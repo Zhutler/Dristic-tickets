@@ -304,10 +304,10 @@ async function checkMonoPayments(telegram, jarId) {
     const now = Math.floor(Date.now() / 1000);
     const from = Math.max(lastTime - 120, now - 24 * 3600); // невелике перекриття, щоб нічого не пропустити
     const items = await mono.fetchStatement(MONO_TOKEN, jarId, from);
-    return runExclusive(() => processMonoItems(telegram, items));
+    return runExclusive(() => processMonoItems(telegram, items, 'виписка'));
 }
 
-async function processMonoItems(telegram, items) {
+async function processMonoItems(telegram, items, source = '') {
     const state = loadJson(MONO_STATE_FILE, { lastTime: 0, seen: [] });
 
     for (const item of items.sort((a, b) => a.time - b.time)) {
@@ -323,7 +323,7 @@ async function processMonoItems(telegram, items) {
         const orders = Object.keys(reqDb).filter(k => k.startsWith('order_')).map(k => reqDb[k]);
         const code = mono.matchPayment(item, orders);
         const sum = (item.amount / 100).toFixed(2);
-        console.log(`monobank: +${sum} ₴, коментар: "${item.comment || ''}" → ${code || 'не знайдено'}`);
+        console.log(`monobank (${source}): +${sum} ₴, коментар: "${item.comment || ''}" → ${code || 'не знайдено'}`);
 
         if (!code) {
             saveReqDB(reqDb);
@@ -393,9 +393,10 @@ function attachMonoWebhook(app, telegram) {
     app.post(MONO_WEBHOOK_PATH, express.json(), (req, res) => {
         res.sendStatus(200); // відповідаємо одразу — monobank чекає лише 5 с
         const data = req.body && req.body.type === 'StatementItem' ? req.body.data : null;
+        console.log(`monobank webhook: подія ${req.body && req.body.type}, ${data && data.account === monoJarId ? 'наша банка' : 'інший рахунок'}`);
         // Токен бачить усі рахунки власника — беремо лише операції нашої банки, решту ігноруємо
         if (!data || !data.statementItem || !monoJarId || data.account !== monoJarId) return;
-        runExclusive(() => processMonoItems(telegram, [data.statementItem]))
+        runExclusive(() => processMonoItems(telegram, [data.statementItem], 'webhook'))
             .catch(e => console.log('monobank webhook:', e.message));
     });
 }
