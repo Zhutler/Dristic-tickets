@@ -7,6 +7,12 @@ const express = require('express');
 const crypto = require('crypto');
 const { computeStats, formatStatsMessage, priceFor, TICKET_TYPES, isValidTelegramId, addAdminId, removeAdminId, removeScannerId, isImageDocument, statsToSheetRows, rowsToCsv } = require('./logic');
 const event = require('./event'); // усе, що відрізняє Nyako-kon від Dristic-con
+const mono = require('./mono');
+
+// Автооплата через банку monobank (вмикається, якщо задані обидві змінні)
+const MONO_TOKEN = process.env.MONO_TOKEN;
+const MONO_JAR = process.env.MONO_JAR; // sendId банки — частина посилання send.monobank.ua/jar/<sendId>
+const MONO_ENABLED = Boolean(MONO_TOKEN && MONO_JAR);
 
 // Бот берет токен из скрытых настроек Railway
 const bot = new Telegraf(process.env.BOT_TOKEN);
@@ -141,6 +147,22 @@ bot.on('message', async (ctx, next) => {
             reqDb[`draft_${userId}`] = { ticketType: data.ticket, count: data.count, ...(isTest ? { test: true } : {}) };
             saveReqDB(reqDb);
 
+            if (MONO_ENABLED) {
+                const order = createOrder(userId, ctx.from.username, data.ticket, data.count, totalSum, isTest);
+                return ctx.reply(
+                    `${isTest ? TEST_MARK : ''}Обрано: ${data.ticket} - ${data.count} шт.\nСума: ${totalSum} ₴\n\n` +
+                    `Натисни «Оплатити» — сума і код уже вписані. Квиток прийде сюди автоматично протягом ~1 хв після оплати.\n\n` +
+                    `Код замовлення: ${order.code} (має бути в коментарі до платежу)\n` +
+                    `Якщо щось пішло не так — надішли скрін чека, орги підтвердять вручну.`,
+                    Markup.inlineKeyboard([
+                        // Звичайне посилання: якщо стоїть mono — відкриється застосунок
+                        [Markup.button.url(`💳 Оплатити в mono — ${totalSum} ₴`, mono.jarLink(MONO_JAR, totalSum, order.code))],
+                        // Те саме посилання всередині Telegram — телефон не перехоплює його в mono, можна платити будь-якою карткою
+                        [Markup.button.webApp('🏦 Іншою карткою / Google Pay', mono.payPageLink(event.payUrl, MONO_JAR, totalSum, order.code))]
+                    ])
+                );
+            }
+
             return ctx.reply(`${isTest ? TEST_MARK : ''}Обрано: ${data.ticket} - ${data.count} шт.\n\nСума: ${totalSum} ₴\nКартка: 💳 ${event.card}\n\nКидай скрін чека!`);
         } catch (e) {
             return ctx.reply('Помилка даних. Спробуй ще раз.');
@@ -170,6 +192,10 @@ async function handleReceipt(ctx, fileId, kind) {
 
     // Видаляємо чернетку, щоб другий чек не кинули на ті ж дані
     delete reqDb[`draft_${userId}`];
+    // Людина пішла ручним шляхом — знімаємо її автозамовлення, щоб не видати квитки двічі
+    for (const key of Object.keys(reqDb)) {
+        if (key.startsWith('order_') && reqDb[key].userId === userId) delete reqDb[key];
+    }
 
     const caption = `${draft.test ? TEST_MARK : ''}Чек від @${ctx.message.from.username || userId}\nКвитки: ${draft.ticketType} (${draft.count} шт.)`;
     const extra = {
@@ -207,6 +233,102 @@ bot.on('document', (ctx, next) => {
     return next(); // не зображення — далі розбереться обробник "неправильний формат"
 });
 
+// Створює квитки (QR) і надсилає їх покупцю. Спільне для ручного підтвердження і автооплати.
+async function issueTickets(telegram, tx) {
+    const db = loadDB();
+    const ticketsToSend = [];
+    const userId = tx.userId;
+    const mark = tx.test ? TEST_MARK : '';
+
+    for (let i = 0; i < tx.count; i++) {
+        const tId = `${event.ticketPrefix}_${userId}_${Math.random().toString(36).substring(7)}`;
+        db[tId] = { used: false, owner: userId, type: tx.ticketType, date: new Date().toISOString(), ...(tx.test ? { test: true } : {}) };
+        const qrBuf = await QRCode.toBuffer(tId);
+        ticketsToSend.push({ type: 'photo', media: { source: qrBuf } });
+    }
+
+    saveDB(db);
+
+    await telegram.sendMessage(userId, `${mark}Оплата підтверджена! Твої квитки (${tx.count} шт.):`);
+    await telegram.sendMediaGroup(userId, ticketsToSend);
+}
+
+// ---------- Автооплата через банку monobank ----------
+// Замовлення зберігаються в requests.json під ключами order_<код> і живуть 24 год.
+const ORDER_TTL_MS = 24 * 60 * 60 * 1000;
+const MONO_STATE_FILE = 'mono-state.json';
+const MONO_POLL_MS = 65 * 1000; // client-info і виписка — не частіше 1 разу на 60 с
+
+function createOrder(userId, username, ticketType, count, total, isTest) {
+    const reqDb = loadReqDB();
+    const codes = Object.keys(reqDb).filter(k => k.startsWith('order_')).map(k => reqDb[k].code);
+    const code = mono.makeOrderCode('DR', codes);
+    reqDb[`order_${code}`] = { code, userId, username: username || null, ticketType, count, total, createdAt: Date.now(), ...(isTest ? { test: true } : {}) };
+    saveReqDB(reqDb);
+    return reqDb[`order_${code}`];
+}
+
+function notifyAdmins(telegram, text) {
+    return Promise.all(loadAdminsDB().map(id => telegram.sendMessage(id, text).catch(() => {})));
+}
+
+async function checkMonoPayments(telegram, jarId) {
+    const state = loadJson(MONO_STATE_FILE, { lastTime: 0, seen: [] });
+    const now = Math.floor(Date.now() / 1000);
+    const from = Math.max(state.lastTime - 120, now - 24 * 3600); // невелике перекриття, щоб нічого не пропустити
+    const items = await mono.fetchStatement(MONO_TOKEN, jarId, from);
+
+    for (const item of items.sort((a, b) => a.time - b.time)) {
+        state.lastTime = Math.max(state.lastTime, item.time);
+        if (state.seen.includes(item.id) || !(item.amount > 0)) continue;
+        state.seen.push(item.id);
+
+        // Свіжий стан замовлень на кожен платіж (поки ми чекали API, могли з'явитися нові)
+        const reqDb = loadReqDB();
+        for (const key of Object.keys(reqDb)) {
+            if (key.startsWith('order_') && Date.now() - reqDb[key].createdAt > ORDER_TTL_MS) delete reqDb[key];
+        }
+        const orders = Object.keys(reqDb).filter(k => k.startsWith('order_')).map(k => reqDb[k]);
+        const code = mono.matchPayment(item, orders);
+        const sum = (item.amount / 100).toFixed(2);
+        console.log(`monobank: +${sum} ₴, коментар: "${item.comment || ''}" → ${code || 'не знайдено'}`);
+
+        if (!code) {
+            saveReqDB(reqDb);
+            await notifyAdmins(telegram, `💸 На банку надійшло ${sum} ₴ без відповідного замовлення.\nКоментар: ${item.comment || '(порожньо)'}\nОпис: ${item.description || ''}`);
+            continue;
+        }
+
+        const order = reqDb[`order_${code}`];
+        delete reqDb[`order_${code}`];
+        delete reqDb[`draft_${order.userId}`]; // скрін уже не потрібен
+        saveReqDB(reqDb);
+        saveJson(MONO_STATE_FILE, state); // фіксуємо одразу, щоб не видати квитки двічі
+
+        try {
+            await issueTickets(telegram, order);
+            await notifyAdmins(telegram, `${order.test ? TEST_MARK : ''}🤖 Автооплата: @${order.username || order.userId} — ${order.ticketType} (${order.count} шт.), ${sum} ₴, код ${code}`);
+        } catch (e) {
+            console.log('Не вдалося видати квитки після автооплати', e);
+            await notifyAdmins(telegram, `⚠️ Оплата ${code} прийшла (${sum} ₴), але квитки не надіслались: ${e.message}`);
+        }
+    }
+
+    state.seen = state.seen.slice(-500);
+    saveJson(MONO_STATE_FILE, state);
+}
+
+async function startMonoPolling(telegram) {
+    const jarId = await mono.findJarId(MONO_TOKEN, MONO_JAR);
+    // Перший запуск: старі поповнення банки не чіпаємо, стежимо лише за новими
+    if (!fs.existsSync(dataPath(MONO_STATE_FILE))) {
+        saveJson(MONO_STATE_FILE, { lastTime: Math.floor(Date.now() / 1000), seen: [] });
+    }
+    console.log('monobank: банку знайдено, перевіряю оплати кожні 65 с');
+    const tick = () => checkMonoPayments(telegram, jarId).catch(e => console.log('monobank:', e.message));
+    setTimeout(() => { tick(); setInterval(tick, MONO_POLL_MS); }, MONO_POLL_MS);
+}
+
 bot.action(/confirm_(.+)/, async (ctx) => {
     if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
 
@@ -217,22 +339,8 @@ bot.action(/confirm_(.+)/, async (ctx) => {
     if (!tx) return ctx.answerCbQuery('Запит застарів або вже оброблений.');
 
     try {
-        const db = loadDB();
-        const ticketsToSend = [];
-        const userId = tx.userId;
         const mark = tx.test ? TEST_MARK : '';
-
-        for (let i = 0; i < tx.count; i++) {
-            const tId = `${event.ticketPrefix}_${userId}_${Math.random().toString(36).substring(7)}`;
-            db[tId] = { used: false, owner: userId, type: tx.ticketType, date: new Date().toISOString(), ...(tx.test ? { test: true } : {}) };
-            const qrBuf = await QRCode.toBuffer(tId);
-            ticketsToSend.push({ type: 'photo', media: { source: qrBuf } });
-        }
-
-        saveDB(db);
-
-        await ctx.telegram.sendMessage(userId, `${mark}Оплата підтверджена! Твої квитки (${tx.count} шт.):`);
-        await ctx.telegram.sendMediaGroup(userId, ticketsToSend);
+        await issueTickets(ctx.telegram, tx);
 
         for (const m of tx.adminMsgs) {
             try {
@@ -463,6 +571,12 @@ if (require.main === module) {
     bot.launch();
     console.log(`Бот ${event.name}: запущено!`);
 
+    if (MONO_ENABLED) {
+        startMonoPolling(bot.telegram).catch(e => console.log('monobank: не вдалося запустити —', e.message));
+    } else {
+        console.log('monobank: вимкнено (немає MONO_TOKEN / MONO_JAR)');
+    }
+
     if (process.env.STATS_KEY) {
         const port = process.env.PORT || 3000;
         createStatsApp(process.env.STATS_KEY).listen(port, () => console.log(`Статистика для таблиці: порт ${port}`));
@@ -472,4 +586,4 @@ if (require.main === module) {
     process.once('SIGTERM', () => bot.stop('SIGTERM'));
 }
 
-module.exports = { bot, createStatsApp };
+module.exports = { bot, createStatsApp, checkMonoPayments };

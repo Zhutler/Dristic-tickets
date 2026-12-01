@@ -5,3 +5,6 @@ admins.json
 config.json
 scanners.json
 archive-*.json
+.env
+data/
+mono-state.json

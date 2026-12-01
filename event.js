@@ -3,7 +3,7 @@
 module.exports = {
     name: 'Dristic-con',
     ticketPrefix: 'DRISTIC', // початок ID квитка в QR-коді
-    card: '4441 1110 6816 3314',
+    card: '4874 1000 3554 3555',
     // Ціни квитків. Назви мають збігатися з тими, що надсилає app.html.
     prices: {
         'Класичний': 300,
@@ -12,5 +12,6 @@ module.exports = {
     // Адміни при першому запуску (далі список живе в admins.json і змінюється з бота).
     defaultAdminIds: ['789355423'],
     appUrl: 'https://zhutler.github.io/Dristic-tickets/app.html?v=4',
+    payUrl: 'https://zhutler.github.io/Dristic-tickets/pay.html?v=1', // сторінка-завантажувач перед банкою monobank
     scannerUrl: 'https://zhutler.github.io/Dristic-tickets/scanner.html?v=1'
 };
