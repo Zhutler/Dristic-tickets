@@ -401,6 +401,40 @@ function attachMonoWebhook(app, telegram) {
     });
 }
 
+// Вмикаємо webhook не одразу: на Railway новий контейнер отримує трафік лише через кілька секунд після старту,
+// а monobank перевіряє адресу в момент запиту. Якщо не вийшло — повторюємо; раз на 30 хв перевіряємо, що webhook на місці.
+function scheduleMonoWebhook(knownUrl) {
+    if (!PUBLIC_URL) {
+        console.log('monobank: немає публічної адреси (PUBLIC_URL / RAILWAY_PUBLIC_DOMAIN) — webhook вимкнено');
+        return;
+    }
+    const url = PUBLIC_URL.replace(/\/$/, '') + MONO_WEBHOOK_PATH;
+    let known = knownUrl; // адреса з першого client-info, щоб не питати monobank зайвий раз
+    let failures = 0;
+    const run = async () => {
+        try {
+            const current = known !== undefined ? known : (await mono.findJar(MONO_TOKEN, MONO_JAR)).webHookUrl;
+            known = undefined;
+            if (current !== url) {
+                await mono.setWebhook(MONO_TOKEN, url);
+                console.log('monobank: webhook увімкнено — оплати приходитимуть миттєво');
+            } else if (failures > 0 || knownUrl !== undefined) {
+                console.log('monobank: webhook на місці');
+            }
+            knownUrl = undefined;
+            failures = 0;
+            setTimeout(run, 30 * 60 * 1000);
+        } catch (e) {
+            known = undefined;
+            failures += 1;
+            const waitMin = Math.min(10, 2 ** (failures - 1)); // 1, 2, 4, 8, 10 хв
+            console.log(`monobank: webhook поки не вдалося увімкнути (${e.message}), повтор через ${waitMin} хв; до того — перевірка виписки`);
+            setTimeout(run, waitMin * 60 * 1000);
+        }
+    };
+    setTimeout(run, 20 * 1000);
+}
+
 async function startMonoPolling(telegram) {
     let jarId;
     let currentWebhook = '';
@@ -423,21 +457,7 @@ async function startMonoPolling(telegram) {
     monoJarId = jarId;
     console.log('monobank: банку знайдено, запасна перевірка виписки кожні 65 с');
 
-    if (PUBLIC_URL) {
-        const url = PUBLIC_URL.replace(/\/$/, '') + MONO_WEBHOOK_PATH;
-        if (currentWebhook === url) {
-            console.log('monobank: webhook уже налаштовано');
-        } else {
-            try {
-                await mono.setWebhook(MONO_TOKEN, url);
-                console.log('monobank: webhook увімкнено — оплати приходитимуть миттєво');
-            } catch (e) {
-                console.log('monobank: не вдалося увімкнути webhook, працюємо через перевірку виписки —', e.message);
-            }
-        }
-    } else {
-        console.log('monobank: немає публічної адреси (PUBLIC_URL / RAILWAY_PUBLIC_DOMAIN) — webhook вимкнено');
-    }
+    scheduleMonoWebhook(currentWebhook);
     const tick = () => checkMonoPayments(telegram, jarId)
         .then(() => reportMonoHealth(telegram, null))
         .catch(e => { console.log('monobank:', e.message); return reportMonoHealth(telegram, e); });
