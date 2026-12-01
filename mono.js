@@ -23,17 +23,20 @@ function makeOrderCode(prefix, existingCodes) {
     }
 }
 
-// Шукає, до якого замовлення належить платіж. Повертає код замовлення або null.
-// Платіж підходить, якщо в коментарі є код (регістр і пробіли не важливі) і сума не менша за потрібну.
+// Шукає, до якого замовлення належить платіж (за кодом у коментарі; регістр і пробіли не важливі).
+// Повертає код замовлення або null. Суму перевіряє вже бот: недоплата накопичується в замовленні.
 function matchPayment(item, orders) {
     if (!item || !(item.amount > 0)) return null;
     const comment = String(item.comment || '').toUpperCase().replace(/\s+/g, '');
     for (const order of orders) {
-        if (comment.includes(order.code.toUpperCase()) && item.amount >= order.total * 100) {
-            return order.code;
-        }
+        if (comment.includes(order.code.toUpperCase())) return order.code;
     }
     return null;
+}
+
+// Скільки копійок ще треба доплатити (0 — оплачено повністю)
+function remainingKop(order) {
+    return Math.max(0, order.total * 100 - (order.paidKop || 0));
 }
 
 async function apiGet(token, urlPath) {
@@ -42,19 +45,30 @@ async function apiGet(token, urlPath) {
     return res.json();
 }
 
-// Знаходить внутрішній id банки за її sendId (частина посилання send.monobank.ua/jar/<sendId>)
-async function findJarId(token, sendId) {
+// Знаходить банку за її sendId (частина посилання send.monobank.ua/jar/<sendId>).
+// Повертає { id, webHookUrl } — id банки і поточну адресу webhook цього токена.
+async function findJar(token, sendId) {
     const info = await apiGet(token, '/personal/client-info');
     const jar = (info.jars || []).find(j => j.sendId === sendId || j.sendId === `jar/${sendId}`);
     if (!jar) {
         const known = (info.jars || []).map(j => `${j.title} → ${j.sendId}`).join(', ') || 'немає банок';
         throw new Error(`Банку ${sendId} не знайдено. Є: ${known}`);
     }
-    return jar.id;
+    return { id: jar.id, webHookUrl: info.webHookUrl || '' };
+}
+
+// Просимо monobank надсилати кожну нову операцію на нашу адресу (банк спершу перевіряє її GET-запитом)
+async function setWebhook(token, url) {
+    const res = await fetch(API + '/personal/webhook', {
+        method: 'POST',
+        headers: { 'X-Token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webHookUrl: url })
+    });
+    if (!res.ok) throw new Error(`monobank webhook: HTTP ${res.status} ${await res.text()}`);
 }
 
 async function fetchStatement(token, accountId, fromSec) {
     return apiGet(token, `/personal/statement/${accountId}/${fromSec}`);
 }
 
-module.exports = { jarLink, payPageLink, makeOrderCode, matchPayment, findJarId, fetchStatement };
+module.exports = { jarLink, payPageLink, makeOrderCode, matchPayment, remainingKop, findJar, setWebhook, fetchStatement };

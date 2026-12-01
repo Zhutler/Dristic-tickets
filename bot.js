@@ -125,7 +125,7 @@ bot.on('message', async (ctx, next) => {
             const data = JSON.parse(rawData);
             const userId = ctx.from.id;
 
-            if (!TICKET_TYPES[data.ticket]) {
+            if (!TICKET_TYPES[data.ticket] || !Number.isInteger(data.count) || data.count < 1 || data.count > 10) {
                 return ctx.reply('Помилка даних. Спробуй ще раз.');
             }
 
@@ -150,16 +150,13 @@ bot.on('message', async (ctx, next) => {
             if (MONO_ENABLED) {
                 const order = createOrder(userId, ctx.from.username, data.ticket, data.count, totalSum, isTest);
                 return ctx.reply(
-                    `${isTest ? TEST_MARK : ''}Обрано: ${data.ticket} - ${data.count} шт.\nСума: ${totalSum} ₴\n\n` +
-                    `Натисни «Оплатити» — сума і код уже вписані. Квиток прийде сюди автоматично протягом ~1 хв після оплати.\n\n` +
-                    `Код замовлення: ${order.code} (має бути в коментарі до платежу)\n` +
-                    `Якщо щось пішло не так — надішли скрін чека, орги підтвердять вручну.`,
-                    Markup.inlineKeyboard([
-                        // Звичайне посилання: якщо стоїть mono — відкриється застосунок
-                        [Markup.button.url(`💳 Оплатити в mono — ${totalSum} ₴`, mono.jarLink(MONO_JAR, totalSum, order.code))],
-                        // Те саме посилання всередині Telegram — телефон не перехоплює його в mono, можна платити будь-якою карткою
-                        [Markup.button.webApp('🏦 Іншою карткою / Google Pay', mono.payPageLink(event.payUrl, MONO_JAR, totalSum, order.code))]
-                    ])
+                    `${isTest ? TEST_MARK : ''}Обрано: ${data.ticket} - ${data.count} шт.\nДо сплати: ${totalSum} ₴\n\n` +
+                    `Обери, як платити — сума і код замовлення вже вписані:\n` +
+                    `• є monobank — перша кнопка\n` +
+                    `• картка іншого банку, Google Pay — друга\n\n` +
+                    `Квиток прийде сюди сам — зазвичай за кілька секунд після оплати. Скрін не потрібен.\n` +
+                    `Код замовлення: ${order.code} — не видаляй його з коментаря.`,
+                    payButtons(totalSum, order.code)
                 );
             }
 
@@ -178,6 +175,10 @@ async function handleReceipt(ctx, fileId, kind) {
     const draft = reqDb[`draft_${userId}`];
 
     if (!draft) return ctx.reply('Спочатку обери квитки через кнопку!');
+
+    if (MONO_ENABLED && freshUnpaidOrder(reqDb, userId)) {
+        return ctx.reply('Оплату за кнопкою бот перевіряє сам — квиток прийде протягом 1–2 хв, скрін не потрібен.\n\nЯкщо за 5 хв квиток не прийде — надішли скрін ще раз, і орги перевірять вручну.');
+    }
 
     // ФІКСУЄМО ТРАНЗАКЦІЮ (ніяких перезаписів)
     const txId = `tx_${Date.now()}_${userId}`;
@@ -254,8 +255,25 @@ async function issueTickets(telegram, tx) {
 }
 
 // ---------- Автооплата через банку monobank ----------
-// Замовлення зберігаються в requests.json під ключами order_<код> і живуть 24 год.
-const ORDER_TTL_MS = 24 * 60 * 60 * 1000;
+// Дві кнопки оплати: застосунок mono і та сама банка всередині Telegram (для будь-якої картки)
+function payButtons(amountUah, code, verb = 'Оплатити') {
+    return Markup.inlineKeyboard([
+        // Звичайне посилання: якщо стоїть mono — відкриється застосунок
+        [Markup.button.url(`💳 ${verb} в mono — ${amountUah} ₴`, mono.jarLink(MONO_JAR, amountUah, code))],
+        // Те саме всередині Telegram — телефон не перехоплює посилання в mono, можна платити будь-якою карткою
+        [Markup.button.webApp(`🏦 Іншою карткою — ${amountUah} ₴`, mono.payPageLink(event.payUrl, MONO_JAR, amountUah, code))]
+    ]);
+}
+
+// Свіже неоплачене замовлення людини (оплата ще може бути в дорозі)
+const FRESH_ORDER_MS = 5 * 60 * 1000;
+function freshUnpaidOrder(reqDb, userId) {
+    return Object.keys(reqDb)
+        .filter(k => k.startsWith('order_') && reqDb[k].userId === userId && Date.now() - reqDb[k].createdAt < FRESH_ORDER_MS)
+        .map(k => reqDb[k])[0] || null;
+}
+// Замовлення зберігаються в requests.json під ключами order_<код> і живуть 3 доби.
+const ORDER_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const MONO_STATE_FILE = 'mono-state.json';
 const MONO_POLL_MS = 65 * 1000; // client-info і виписка — не частіше 1 разу на 60 с
 
@@ -272,11 +290,25 @@ function notifyAdmins(telegram, text) {
     return Promise.all(loadAdminsDB().map(id => telegram.sendMessage(id, text).catch(() => {})));
 }
 
+// Платежі обробляються строго по одному: webhook і перевірка виписки можуть принести той самий платіж одночасно
+let monoQueue = Promise.resolve();
+function runExclusive(fn) {
+    const p = monoQueue.then(fn);
+    monoQueue = p.catch(() => {});
+    return p;
+}
+
+// Запасний шлях: раз на хвилину читаємо виписку банки (раптом webhook не дійшов)
 async function checkMonoPayments(telegram, jarId) {
-    const state = loadJson(MONO_STATE_FILE, { lastTime: 0, seen: [] });
+    const { lastTime } = loadJson(MONO_STATE_FILE, { lastTime: 0, seen: [] });
     const now = Math.floor(Date.now() / 1000);
-    const from = Math.max(state.lastTime - 120, now - 24 * 3600); // невелике перекриття, щоб нічого не пропустити
+    const from = Math.max(lastTime - 120, now - 24 * 3600); // невелике перекриття, щоб нічого не пропустити
     const items = await mono.fetchStatement(MONO_TOKEN, jarId, from);
+    return runExclusive(() => processMonoItems(telegram, items));
+}
+
+async function processMonoItems(telegram, items) {
+    const state = loadJson(MONO_STATE_FILE, { lastTime: 0, seen: [] });
 
     for (const item of items.sort((a, b) => a.time - b.time)) {
         state.lastTime = Math.max(state.lastTime, item.time);
@@ -300,6 +332,23 @@ async function checkMonoPayments(telegram, jarId) {
         }
 
         const order = reqDb[`order_${code}`];
+        order.paidKop = (order.paidKop || 0) + item.amount;
+        const leftKop = mono.remainingKop(order);
+
+        if (leftKop > 0) {
+            // Недоплата: зараховуємо і просимо доплатити решту з тим самим кодом
+            saveReqDB(reqDb);
+            saveJson(MONO_STATE_FILE, state);
+            const paid = (order.paidKop / 100).toFixed(2);
+            const left = Math.ceil(leftKop / 100);
+            await telegram.sendMessage(order.userId,
+                `Отримали ${paid} з ${order.total} ₴ за замовлення ${code}.\nДоплати ще ${left} ₴ з тим самим кодом у коментарі — і квитки прийдуть автоматично.`,
+                payButtons(left, code, 'Доплатити')
+            ).catch(e => console.log('Не вдалося написати покупцю про недоплату', e.message));
+            await notifyAdmins(telegram, `${order.test ? TEST_MARK : ''}⚠️ Недоплата ${code}: @${order.username || order.userId} надіслав ${sum} ₴, всього ${paid} з ${order.total} ₴. Попросили доплатити.`);
+            continue;
+        }
+
         delete reqDb[`order_${code}`];
         delete reqDb[`draft_${order.userId}`]; // скрін уже не потрібен
         saveReqDB(reqDb);
@@ -307,7 +356,9 @@ async function checkMonoPayments(telegram, jarId) {
 
         try {
             await issueTickets(telegram, order);
-            await notifyAdmins(telegram, `${order.test ? TEST_MARK : ''}🤖 Автооплата: @${order.username || order.userId} — ${order.ticketType} (${order.count} шт.), ${sum} ₴, код ${code}`);
+            const totalPaid = (order.paidKop / 100).toFixed(2);
+            const extra = order.paidKop > order.total * 100 ? ` (переплата ${((order.paidKop - order.total * 100) / 100).toFixed(2)} ₴)` : '';
+            await notifyAdmins(telegram, `${order.test ? TEST_MARK : ''}🤖 Автооплата: @${order.username || order.userId} — ${order.ticketType} (${order.count} шт.), ${totalPaid} ₴${extra}, код ${code}`);
         } catch (e) {
             console.log('Не вдалося видати квитки після автооплати', e);
             await notifyAdmins(telegram, `⚠️ Оплата ${code} прийшла (${sum} ₴), але квитки не надіслались: ${e.message}`);
@@ -318,14 +369,77 @@ async function checkMonoPayments(telegram, jarId) {
     saveJson(MONO_STATE_FILE, state);
 }
 
+// Одна помилка — не привід панікувати (мережа, ліміт запитів). Сповіщаємо після 3 поспіль (~3 хв).
+let monoFailing = false;
+let monoErrorsInRow = 0;
+async function reportMonoHealth(telegram, error, immediate = false) {
+    monoErrorsInRow = error ? monoErrorsInRow + 1 : 0;
+    if (error && !monoFailing && (immediate || monoErrorsInRow >= 3)) {
+        monoFailing = true;
+        await notifyAdmins(telegram, `🚨 Автооплата не працює: ${error.message}\nПокупці не отримають квитки автоматично — підтверджуйте скріни вручну. Перевір MONO_TOKEN / MONO_JAR у Railway.`);
+    } else if (!error && monoFailing) {
+        monoFailing = false;
+        await notifyAdmins(telegram, '✅ Автооплата знову працює.');
+    }
+}
+
+// Основний шлях: monobank сам надсилає кожну операцію на секретну адресу нашого сервера
+let monoJarId = null;
+const MONO_WEBHOOK_PATH = `/mono/${crypto.createHash('sha256').update(`mono-webhook:${MONO_TOKEN || ''}`).digest('hex').slice(0, 32)}`;
+const PUBLIC_URL = process.env.PUBLIC_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '');
+
+function attachMonoWebhook(app, telegram) {
+    app.get(MONO_WEBHOOK_PATH, (req, res) => res.sendStatus(200)); // перевірка адреси від monobank
+    app.post(MONO_WEBHOOK_PATH, express.json(), (req, res) => {
+        res.sendStatus(200); // відповідаємо одразу — monobank чекає лише 5 с
+        const data = req.body && req.body.type === 'StatementItem' ? req.body.data : null;
+        // Токен бачить усі рахунки власника — беремо лише операції нашої банки, решту ігноруємо
+        if (!data || !data.statementItem || !monoJarId || data.account !== monoJarId) return;
+        runExclusive(() => processMonoItems(telegram, [data.statementItem]))
+            .catch(e => console.log('monobank webhook:', e.message));
+    });
+}
+
 async function startMonoPolling(telegram) {
-    const jarId = await mono.findJarId(MONO_TOKEN, MONO_JAR);
+    let jarId;
+    let currentWebhook = '';
+    try {
+        const jar = await mono.findJar(MONO_TOKEN, MONO_JAR);
+        jarId = jar.id;
+        currentWebhook = jar.webHookUrl;
+    } catch (e) {
+        console.log('monobank: не вдалося запустити —', e.message);
+        await reportMonoHealth(telegram, e, true);
+        // Спробуємо ще раз за 5 хв (наприклад, після оновлення токена)
+        setTimeout(() => startMonoPolling(telegram), 5 * 60 * 1000);
+        return;
+    }
+    await reportMonoHealth(telegram, null);
     // Перший запуск: старі поповнення банки не чіпаємо, стежимо лише за новими
     if (!fs.existsSync(dataPath(MONO_STATE_FILE))) {
         saveJson(MONO_STATE_FILE, { lastTime: Math.floor(Date.now() / 1000), seen: [] });
     }
-    console.log('monobank: банку знайдено, перевіряю оплати кожні 65 с');
-    const tick = () => checkMonoPayments(telegram, jarId).catch(e => console.log('monobank:', e.message));
+    monoJarId = jarId;
+    console.log('monobank: банку знайдено, запасна перевірка виписки кожні 65 с');
+
+    if (PUBLIC_URL) {
+        const url = PUBLIC_URL.replace(/\/$/, '') + MONO_WEBHOOK_PATH;
+        if (currentWebhook === url) {
+            console.log('monobank: webhook уже налаштовано');
+        } else {
+            try {
+                await mono.setWebhook(MONO_TOKEN, url);
+                console.log('monobank: webhook увімкнено — оплати приходитимуть миттєво');
+            } catch (e) {
+                console.log('monobank: не вдалося увімкнути webhook, працюємо через перевірку виписки —', e.message);
+            }
+        }
+    } else {
+        console.log('monobank: немає публічної адреси (PUBLIC_URL / RAILWAY_PUBLIC_DOMAIN) — webhook вимкнено');
+    }
+    const tick = () => checkMonoPayments(telegram, jarId)
+        .then(() => reportMonoHealth(telegram, null))
+        .catch(e => { console.log('monobank:', e.message); return reportMonoHealth(telegram, e); });
     setTimeout(() => { tick(); setInterval(tick, MONO_POLL_MS); }, MONO_POLL_MS);
 }
 
@@ -539,6 +653,9 @@ bot.command('reset_tickets', (ctx) => {
 // а надіслала не зображення (посилання, текст, PDF, стікер...) — кажемо, що потрібне саме фото.
 bot.on('message', (ctx) => {
     const reqDb = loadReqDB();
+    if (MONO_ENABLED && freshUnpaidOrder(reqDb, ctx.from.id)) {
+        return ctx.reply('Чекаю на оплату за кнопкою вище — квиток прийде сам протягом 1–2 хв після оплати.');
+    }
     if (reqDb[`draft_${ctx.from.id}`]) {
         return ctx.reply('⚠️ Потрібен саме скріншот чека — зображенням (фото).\nПосилання, текст чи інші файли не підходять. Надішли, будь ласка, скріншот.');
     }
@@ -558,6 +675,7 @@ function keyMatches(given, expected) {
 
 function createStatsApp(statsKey) {
     const app = express();
+    if (!statsKey) return app;
     app.get('/stats.csv', (req, res) => {
         if (!keyMatches(req.query.key, statsKey)) return res.status(403).send('Forbidden');
         const stats = computeStats(loadDB(), loadReqDB());
@@ -571,19 +689,24 @@ if (require.main === module) {
     bot.launch();
     console.log(`Бот ${event.name}: запущено!`);
 
-    if (MONO_ENABLED) {
-        startMonoPolling(bot.telegram).catch(e => console.log('monobank: не вдалося запустити —', e.message));
-    } else {
-        console.log('monobank: вимкнено (немає MONO_TOKEN / MONO_JAR)');
-    }
+    const app = createStatsApp(process.env.STATS_KEY);
+    if (MONO_ENABLED) attachMonoWebhook(app, bot.telegram);
 
-    if (process.env.STATS_KEY) {
+    const startMono = () => {
+        if (MONO_ENABLED) startMonoPolling(bot.telegram);
+        else console.log('monobank: вимкнено (немає MONO_TOKEN / MONO_JAR)');
+    };
+
+    if (process.env.STATS_KEY || MONO_ENABLED) {
         const port = process.env.PORT || 3000;
-        createStatsApp(process.env.STATS_KEY).listen(port, () => console.log(`Статистика для таблиці: порт ${port}`));
+        // Сервер має вже слухати, коли monobank перевірятиме адресу webhook
+        app.listen(port, () => { console.log(`HTTP-сервер: порт ${port}`); startMono(); });
+    } else {
+        startMono();
     }
 
     process.once('SIGINT', () => bot.stop('SIGINT'));
     process.once('SIGTERM', () => bot.stop('SIGTERM'));
 }
 
-module.exports = { bot, createStatsApp, checkMonoPayments };
+module.exports = { bot, createStatsApp, checkMonoPayments, attachMonoWebhook, MONO_WEBHOOK_PATH, setMonoJarId: id => { monoJarId = id; } };
