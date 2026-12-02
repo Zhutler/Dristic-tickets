@@ -177,11 +177,20 @@ test('performer ticket: only people on the performers list can buy it', async ()
     assert.match(repliesTo(BUYER)[0], /лише для тих, хто пройшов відбір/);
     assert.ok(!fs.existsSync(path.join(DATA_DIR, 'requests.json')) || !readData('requests.json')[`draft_${BUYER}`], 'no purchase started');
 
-    // Адмін додає виступаючого через вибір контакту — йому приходить повідомлення
+    // Адмін додає виступаючого через вибір контакту — тихо, без повідомлення людині
     await send(msg(ADMIN, { users_shared: { request_id: 3, users: [{ user_id: BUYER, username: 'star', first_name: 'Зірка' }] } }));
     assert.match(repliesTo(ADMIN)[0], /✅ Додано виступаючих: @star Зірка/);
-    assert.match(repliesTo(BUYER)[0], /Тебе додано до списку виступаючих/);
+    assert.equal(repliesTo(BUYER).length, 0, 'performer is not told before the announcement');
     assert.deepEqual(readData('performers.json'), [String(BUYER)]);
+
+    // «📣 Повідомити»: спершу підтвердження, потім розсилка лише новим
+    await send(callback(ADMIN, 'ppl:notify:perf'));
+    assert.equal(repliesTo(BUYER).length, 0, 'asks before sending');
+    await send(callback(ADMIN, 'ppl:notify:perf:yes'));
+    assert.match(repliesTo(BUYER)[0], /Ти в списку виступаючих/);
+    assert.deepEqual(readData('performers-notified.json'), [String(BUYER)]);
+    await send(callback(ADMIN, 'ppl:notify:perf:yes'));
+    assert.equal(repliesTo(BUYER).length, 0, 'already notified people are not messaged again');
 
     await send(webApp(BUYER, { ticket: 'Для виступаючих', count: 1 }));
     assert.match(repliesTo(BUYER)[0], new RegExp(`${PERFORMER} ₴`));

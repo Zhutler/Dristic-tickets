@@ -91,6 +91,11 @@ function loadPerformersDB() {
 }
 function savePerformersDB(ids) { saveJson('performers.json', ids); }
 function isPerformer(idStr) { return loadPerformersDB().includes(idStr); }
+function loadNotifiedDB() {
+    try { const v = loadJson('performers-notified.json', []); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+}
+function saveNotifiedDB(ids) { saveJson('performers-notified.json', ids); }
+const PERFORMER_NOTICE = `🎤 Вітаємо! Ти в списку виступаючих ${event.name}.\nТепер можеш купити квиток «Для виступаючих» через кнопку «Купити квиток 🎟».`;
 
 // Імена людей, яких додали через вибір контакту (щоб у списках було видно не лише ID)
 function loadPeopleDB() {
@@ -624,7 +629,7 @@ const CONTACT_PICKERS = {
     [SCANNER_REQUEST_ID]: { load: loadScannersDB, save: saveScannersDB, addedLabel: 'сканера', countLabel: 'сканерів', alreadyLabel: 'Вже сканер' },
     [PERFORMER_REQUEST_ID]: {
         load: loadPerformersDB, save: savePerformersDB, addedLabel: 'виступаючих', countLabel: 'виступаючих', alreadyLabel: 'Вже у списку',
-        notify: `🎤 Тебе додано до списку виступаючих ${event.name}! Тепер можеш купити квиток «Для виступаючих» через кнопку «Купити квиток 🎟».`
+        note: '🤫 Їм нічого не надіслано. Коли оголосите результати — відкрий «🎤 Виступаючі» і натисни «📣 Повідомити».'
     }
 };
 
@@ -655,14 +660,7 @@ bot.on(message('users_shared'), async (ctx, next) => {
     if (added.length) lines.push(`✅ Додано ${picker.addedLabel}: ${added.map(personLabel).join(', ')}. Всього ${picker.countLabel}: ${ids.length}`);
     if (already.length) lines.push(`${picker.alreadyLabel}: ${already.map(personLabel).join(', ')}`);
 
-    // Повідомляємо доданих (вийде лише з тими, хто вже запускав бота)
-    if (picker.notify && added.length) {
-        const unreachable = [];
-        for (const id of added) {
-            try { await ctx.telegram.sendMessage(id, picker.notify); } catch (e) { unreachable.push(personLabel(id)); }
-        }
-        if (unreachable.length) lines.push(`ℹ️ Не вдалося написати: ${unreachable.join(', ')} — вони ще не запускали бота. У списку вони є, купити зможуть, щойно відкриють бота.`);
-    }
+    if (picker.note && added.length) lines.push(picker.note);
     return ctx.reply(lines.join('\n'));
 });
 
@@ -686,10 +684,18 @@ function roleListView(role) {
     const def = ROLE_LISTS[role];
     const ids = def.load();
     if (!ids.length) return { text: `${def.title}: список порожній.\nДодай кнопкою «${def.addButton}».`, extra: {} };
+    const notified = role === 'perf' ? loadNotifiedDB() : [];
+    const mark = id => (notified.includes(id) ? ' ✉️' : '');
     const rows = ids.map(id => [Markup.button.callback(`❌ ${personLabel(id)}`.slice(0, 60), `ppl:rm:${role}:${id}`)]);
+    let legend = '';
+    if (role === 'perf') {
+        const fresh = ids.filter(id => !notified.includes(id)).length;
+        if (fresh) rows.push([Markup.button.callback(`📣 Повідомити виступаючих (${fresh})`, 'ppl:notify:perf')]);
+        legend = '\n✉️ — уже отримав повідомлення.';
+    }
     if (def.clearable) rows.push([Markup.button.callback('🧹 Очистити весь список', `ppl:clear:${role}`)]);
     return {
-        text: `${def.title} (${ids.length}):\n${ids.map((id, i) => `${i + 1}. ${personLabel(id)}`).join('\n')}\n\nНатисни ❌, щоб видалити людину.`,
+        text: `${def.title} (${ids.length}):\n${ids.map((id, i) => `${i + 1}. ${personLabel(id)}${mark(id)}`).join('\n')}\n\nНатисни ❌, щоб видалити людину.${legend}`,
         extra: Markup.inlineKeyboard(rows)
     };
 }
@@ -728,8 +734,43 @@ bot.action(/^ppl:rm:(admin|scanner|perf):(\d+)$/, async (ctx) => {
         return ctx.answerCbQuery(result.reason === 'last_admin' ? '❌ Не можна видалити останнього адміна' : 'Вже видалено');
     }
     def.save(result.ids);
+    if (role === 'perf') saveNotifiedDB(loadNotifiedDB().filter(x => x !== id));
     await editView(ctx, roleListView(role));
     return ctx.answerCbQuery(`Видалено: ${personLabel(id)}`.slice(0, 190));
+});
+
+bot.action(/^ppl:notify:perf$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    const notified = loadNotifiedDB();
+    const fresh = loadPerformersDB().filter(id => !notified.includes(id));
+    if (!fresh.length) { await editView(ctx, roleListView('perf')); return ctx.answerCbQuery('Усі вже повідомлені'); }
+    const closed = loadConfigDB().performerTicketsOpen === false;
+    await editView(ctx, {
+        text: `📣 Надіслати повідомлення ${fresh.length} виступаючим?\n\n«${PERFORMER_NOTICE}»` +
+            (closed ? '\n\n⚠️ Продаж квитків для виступаючих зараз вимкнено — після розсилки натисни «🟢 Увімкнути виступаючих», щоб вони могли купити.' : ''),
+        extra: Markup.inlineKeyboard([
+            [Markup.button.callback('✅ Надіслати', 'ppl:notify:perf:yes')],
+            [Markup.button.callback('↩️ Скасувати', 'ppl:view:perf')]
+        ])
+    });
+    return ctx.answerCbQuery();
+});
+
+bot.action(/^ppl:notify:perf:yes$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    await ctx.answerCbQuery('Надсилаю…');
+    const notified = loadNotifiedDB();
+    const fresh = loadPerformersDB().filter(id => !notified.includes(id));
+    const sent = [];
+    const unreachable = [];
+    for (const id of fresh) {
+        try { await ctx.telegram.sendMessage(id, PERFORMER_NOTICE); sent.push(id); } catch (e) { unreachable.push(personLabel(id)); }
+    }
+    saveNotifiedDB([...loadNotifiedDB(), ...sent]);
+    const view = roleListView('perf');
+    const report = `✅ Повідомлено: ${sent.length}.` +
+        (unreachable.length ? `\nℹ️ Не вдалося написати: ${unreachable.join(', ')} — вони ще не запускали бота. Попроси їх відкрити бота і натисни «📣 Повідомити» ще раз (тоді отримають лише вони).` : '');
+    await editView(ctx, { text: `${report}\n\n${view.text}`, extra: view.extra });
 });
 
 bot.action(/^ppl:clear:perf$/, async (ctx) => {
@@ -748,6 +789,7 @@ bot.action(/^ppl:clear:perf$/, async (ctx) => {
 bot.action(/^ppl:clear:perf:yes$/, async (ctx) => {
     if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
     savePerformersDB([]);
+    saveNotifiedDB([]);
     await editView(ctx, { text: '✅ Список виступаючих очищено.', extra: {} });
     return ctx.answerCbQuery('Очищено');
 });
@@ -759,6 +801,7 @@ bot.command('removeperformer', (ctx) => {
     const result = removeScannerId(loadPerformersDB(), targetId);
     if (!result.removed) return ctx.reply('Цього ID немає у списку виступаючих.');
     savePerformersDB(result.scannerIds);
+    saveNotifiedDB(loadNotifiedDB().filter(x => x !== targetId));
     ctx.reply(`✅ Видалено з виступаючих: ${personLabel(targetId)}. Залишилось: ${result.scannerIds.length}`);
 });
 
@@ -815,6 +858,7 @@ function doReset() {
     saveDB({});
     saveReqDB({});
     savePerformersDB([]);
+    saveNotifiedDB([]);
     return `✅ Продажі скинуто. ${count} квитків перенесено в архів (${archiveFile}), список виступаючих очищено.`;
 }
 
