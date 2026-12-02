@@ -186,7 +186,7 @@ test('performer ticket: only people on the performers list can buy it', async ()
     await send(webApp(BUYER, { ticket: 'Для виступаючих', count: 1 }));
     assert.match(repliesTo(BUYER)[0], new RegExp(`${PERFORMER} ₴`));
 
-    await send(text(ADMIN, '📋 Виступаючі'));
+    await send(text(ADMIN, '🎤 Виступаючі'));
     assert.match(repliesTo(ADMIN)[0], /1\. @star Зірка/);
 
     await send(text(ADMIN, `/removeperformer ${BUYER}`));
@@ -268,14 +268,58 @@ test('non-admin sharing a contact cannot add scanners', async () => {
     assert.ok(!fs.existsSync(scannersFile) || readData('scanners.json').length === 0, 'nobody was added');
 });
 
-test('/reset_tickets without confirm only warns, changes nothing', async () => {
+function inlineButtons(cs) {
+    const m = cs.find(c => c.method === 'sendMessage' || c.method === 'editMessageText');
+    return ((m && m.payload.reply_markup && m.payload.reply_markup.inline_keyboard) || []).flat();
+}
+
+test('«♻️ Скинути продажі» only warns with confirm buttons, changes nothing', async () => {
     resetData();
     fs.writeFileSync(path.join(DATA_DIR, 'tickets.json'), JSON.stringify({ a: { used: true, type: 'Класичний' } }));
-    await send(text(ADMIN, '/reset_tickets'));
-    assert.match(repliesTo(ADMIN)[0], /архів/);
-    assert.match(repliesTo(ADMIN)[0], /\/reset_tickets confirm/);
+    for (const trigger of ['♻️ Скинути продажі', '/reset_tickets']) {
+        await send(text(ADMIN, trigger));
+        assert.match(repliesTo(ADMIN)[0], /архів/);
+        assert.deepEqual(inlineButtons(calls).map(b => b.callback_data), ['reset:yes', 'reset:no']);
+    }
+    await send(callback(ADMIN, 'reset:no'));
     assert.equal(Object.keys(readData('tickets.json')).length, 1);
     assert.equal(fs.readdirSync(DATA_DIR).filter(f => f.startsWith('archive-')).length, 0);
+});
+
+test('reset button «Так, скинути» archives sales and clears performers', async () => {
+    resetData();
+    fs.writeFileSync(path.join(DATA_DIR, 'tickets.json'), JSON.stringify({ a: { used: true, type: 'Класичний' } }));
+    fs.writeFileSync(path.join(DATA_DIR, 'performers.json'), JSON.stringify([String(BUYER)]));
+    await send(callback(ADMIN, 'reset:yes'));
+    assert.deepEqual(readData('tickets.json'), {});
+    assert.deepEqual(readData('performers.json'), []);
+    const archive = readData(fs.readdirSync(DATA_DIR).find(f => f.startsWith('archive-')));
+    assert.deepEqual(archive.performers, [String(BUYER)]);
+    await send(callback(BUYER, 'reset:yes'));
+    assert.equal(fs.readdirSync(DATA_DIR).filter(f => f.startsWith('archive-')).length, 1, 'non-admin cannot reset');
+});
+
+test('people lists: remove by ❌ button, last admin is protected, performers can be cleared', async () => {
+    resetData();
+    fs.writeFileSync(path.join(DATA_DIR, 'scanners.json'), JSON.stringify([String(OTHER)]));
+    await send(text(ADMIN, '👥 Сканери'));
+    assert.deepEqual(inlineButtons(calls).map(b => b.callback_data), [`ppl:rm:scanner:${OTHER}`]);
+    await send(callback(ADMIN, `ppl:rm:scanner:${OTHER}`));
+    assert.deepEqual(readData('scanners.json'), []);
+
+    await send(callback(ADMIN, `ppl:rm:admin:${ADMIN}`));
+    assert.deepEqual(readData('admins.json'), [String(ADMIN)], 'last admin stays');
+
+    fs.writeFileSync(path.join(DATA_DIR, 'performers.json'), JSON.stringify([String(BUYER), String(OTHER)]));
+    await send(text(ADMIN, '🎤 Виступаючі'));
+    assert.ok(inlineButtons(calls).some(b => b.callback_data === 'ppl:clear:perf'));
+    await send(callback(ADMIN, 'ppl:clear:perf'));
+    assert.equal(readData('performers.json').length, 2, 'asks first');
+    await send(callback(ADMIN, 'ppl:clear:perf:yes'));
+    assert.deepEqual(readData('performers.json'), []);
+
+    await send(callback(BUYER, `ppl:rm:admin:${ADMIN}`));
+    assert.deepEqual(readData('admins.json'), [String(ADMIN)]);
 });
 
 test('/reset_tickets confirm archives tickets and pending purchases, then starts from zero', async () => {

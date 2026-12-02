@@ -128,13 +128,12 @@ bot.start(async (ctx) => {
     }
     if (userIsAdmin) {
         buttons.push(['📊 Статистика', Markup.button.webApp('🧪 Тест', TEST_APP_URL)]);
-        buttons.push([Markup.button.userRequest('➕ Додати адміна', ADMIN_REQUEST_ID), '➖ Видалити адміна']);
-        buttons.push([Markup.button.userRequest('➕ Додати сканера', SCANNER_REQUEST_ID)]);
-        buttons.push([
-            Markup.button.userRequest('➕ Додати виступаючих', PERFORMER_REQUEST_ID, { max_quantity: 10, request_name: true, request_username: true }),
-            '📋 Виступаючі'
-        ]);
+        const named = { request_name: true, request_username: true };
+        buttons.push([Markup.button.userRequest('➕ Додати адміна', ADMIN_REQUEST_ID, named), '👥 Адміни']);
+        buttons.push([Markup.button.userRequest('➕ Додати сканера', SCANNER_REQUEST_ID, named), '👥 Сканери']);
+        buttons.push([Markup.button.userRequest('➕ Додати виступаючих', PERFORMER_REQUEST_ID, { max_quantity: 10, ...named }), '🎤 Виступаючі']);
         buttons.push(['🟢 Увімкнути виступаючих', '🔴 Вимкнути виступаючих']);
+        buttons.push(['♻️ Скинути продажі']);
     }
     ctx.reply(`Вітаємо на ${event.name}! 🎫`, Markup.keyboard(buttons).resize());
 });
@@ -617,11 +616,6 @@ bot.hears('📊 Статистика', sendStats);
 bot.hears('🟢 Увімкнути виступаючих', openPerformerSales);
 bot.hears('🔴 Вимкнути виступаючих', closePerformerSales);
 
-bot.hears('➖ Видалити адміна', (ctx) => {
-    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
-    const admins = loadAdminsDB();
-    ctx.reply(`Щоб видалити адміна, напиши команду:\n/removeadmin <telegram_id>\n\nПоточні адміни:\n${admins.join('\n')}`);
-});
 
 // Кнопки "➕ Додати адміна" / "➕ Додати сканера" відкривають список контактів;
 // Telegram повертає вибраних користувачів з request_id тієї кнопки, яку натиснули.
@@ -672,14 +666,91 @@ bot.on(message('users_shared'), async (ctx, next) => {
     return ctx.reply(lines.join('\n'));
 });
 
-function listPerformers(ctx) {
-    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
-    const ids = loadPerformersDB();
-    if (!ids.length) return ctx.reply('Список виступаючих порожній. Додай їх кнопкою «➕ Додати виступаючих».');
-    return ctx.reply(`🎤 Виступаючі (${ids.length}):\n${ids.map((id, i) => `${i + 1}. ${personLabel(id)}`).join('\n')}\n\nВидалити: /removeperformer <telegram_id>`);
+// ---------- Списки людей з кнопками «❌ видалити» ----------
+const ROLE_LISTS = {
+    admin: {
+        title: '👥 Адміни', addButton: '➕ Додати адміна', load: loadAdminsDB, save: saveAdminsDB,
+        remove: (ids, id) => { const r = removeAdminId(ids, id); return { removed: r.removed, ids: r.adminIds, reason: r.reason }; }
+    },
+    scanner: {
+        title: '👥 Сканери', addButton: '➕ Додати сканера', load: loadScannersDB, save: saveScannersDB,
+        remove: (ids, id) => { const r = removeScannerId(ids, id); return { removed: r.removed, ids: r.scannerIds }; }
+    },
+    perf: {
+        title: '🎤 Виступаючі', addButton: '➕ Додати виступаючих', load: loadPerformersDB, save: savePerformersDB, clearable: true,
+        remove: (ids, id) => { const r = removeScannerId(ids, id); return { removed: r.removed, ids: r.scannerIds }; }
+    }
+};
+
+function roleListView(role) {
+    const def = ROLE_LISTS[role];
+    const ids = def.load();
+    if (!ids.length) return { text: `${def.title}: список порожній.\nДодай кнопкою «${def.addButton}».`, extra: {} };
+    const rows = ids.map(id => [Markup.button.callback(`❌ ${personLabel(id)}`.slice(0, 60), `ppl:rm:${role}:${id}`)]);
+    if (def.clearable) rows.push([Markup.button.callback('🧹 Очистити весь список', `ppl:clear:${role}`)]);
+    return {
+        text: `${def.title} (${ids.length}):\n${ids.map((id, i) => `${i + 1}. ${personLabel(id)}`).join('\n')}\n\nНатисни ❌, щоб видалити людину.`,
+        extra: Markup.inlineKeyboard(rows)
+    };
 }
-bot.hears('📋 Виступаючі', listPerformers);
-bot.command('performers', listPerformers);
+
+function showRoleList(role) {
+    return (ctx) => {
+        if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+        const view = roleListView(role);
+        return ctx.reply(view.text, view.extra);
+    };
+}
+bot.hears('👥 Адміни', showRoleList('admin'));
+bot.hears('➖ Видалити адміна', showRoleList('admin')); // стара кнопка, якщо в когось ще не оновилась клавіатура
+bot.hears('👥 Сканери', showRoleList('scanner'));
+bot.hears('🎤 Виступаючі', showRoleList('perf'));
+bot.hears('📋 Виступаючі', showRoleList('perf'));
+bot.command('performers', showRoleList('perf'));
+
+async function editView(ctx, view) {
+    try { await ctx.editMessageText(view.text, view.extra); } catch (e) { /* повідомлення не змінилось */ }
+}
+
+bot.action(/^ppl:view:(admin|scanner|perf)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    await editView(ctx, roleListView(ctx.match[1]));
+    return ctx.answerCbQuery();
+});
+
+bot.action(/^ppl:rm:(admin|scanner|perf):(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    const [, role, id] = ctx.match;
+    const def = ROLE_LISTS[role];
+    const result = def.remove(def.load(), id);
+    if (!result.removed) {
+        await editView(ctx, roleListView(role));
+        return ctx.answerCbQuery(result.reason === 'last_admin' ? '❌ Не можна видалити останнього адміна' : 'Вже видалено');
+    }
+    def.save(result.ids);
+    await editView(ctx, roleListView(role));
+    return ctx.answerCbQuery(`Видалено: ${personLabel(id)}`.slice(0, 190));
+});
+
+bot.action(/^ppl:clear:perf$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    const count = loadPerformersDB().length;
+    await editView(ctx, {
+        text: `🧹 Очистити список виступаючих (${count})?\nВони не зможуть купити квиток «Для виступаючих», поки їх не додадуть знову.`,
+        extra: Markup.inlineKeyboard([
+            [Markup.button.callback('✅ Так, очистити', 'ppl:clear:perf:yes')],
+            [Markup.button.callback('↩️ Скасувати', 'ppl:view:perf')]
+        ])
+    });
+    return ctx.answerCbQuery();
+});
+
+bot.action(/^ppl:clear:perf:yes$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    savePerformersDB([]);
+    await editView(ctx, { text: '✅ Список виступаючих очищено.', extra: {} });
+    return ctx.answerCbQuery('Очищено');
+});
 
 bot.command('removeperformer', (ctx) => {
     if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
@@ -719,25 +790,56 @@ bot.command('removescanner', (ctx) => {
     ctx.reply(`✅ Видалено сканера ${targetId}. Всього сканерів: ${result.scannerIds.length}`);
 });
 
-bot.command('reset_tickets', (ctx) => {
-    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+// Обнулення між івентами: квитки, незавершені покупки і список виступаючих ідуть в архів.
+function resetWarning() {
+    const count = Object.keys(loadDB()).length;
+    const performers = loadPerformersDB().length;
+    return {
+        text: `⚠️ Скинути продажі?\n\n• ${count} квитків і всі незавершені покупки перейдуть в архів, статистика почнеться з нуля\n• список виступаючих (${performers}) буде очищено\n\nАдміни і сканери залишаться.`,
+        extra: Markup.inlineKeyboard([
+            [Markup.button.callback('✅ Так, скинути', 'reset:yes')],
+            [Markup.button.callback('↩️ Скасувати', 'reset:no')]
+        ])
+    };
+}
 
+function doReset() {
     const ticketsDb = loadDB();
     const requestsDb = loadReqDB();
+    const performers = loadPerformersDB();
     const count = Object.keys(ticketsDb).length;
-    const confirmed = ctx.message.text.split(' ')[1] === 'confirm';
-
-    if (!confirmed) {
-        return ctx.reply(`⚠️ Це обнулить статистику: ${count} квитків і всі незавершені покупки буде перенесено в архів, а продажі почнуться з нуля.\n\nЩоб підтвердити, напиши: /reset_tickets confirm`);
-    }
-
     // Спершу архів, потім очищення: якщо архів не запишеться, нічого не зітреться.
     const archivedAt = new Date().toISOString();
     const archiveFile = `archive-${archivedAt.replace(/[:.]/g, '-')}.json`;
-    saveJson(archiveFile, { archivedAt, tickets: ticketsDb, requests: requestsDb });
+    saveJson(archiveFile, { archivedAt, tickets: ticketsDb, requests: requestsDb, performers });
     saveDB({});
     saveReqDB({});
-    ctx.reply(`✅ Статистику обнулено. ${count} квитків перенесено в архів (${archiveFile}).`);
+    savePerformersDB([]);
+    return `✅ Продажі скинуто. ${count} квитків перенесено в архів (${archiveFile}), список виступаючих очищено.`;
+}
+
+function askReset(ctx) {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+    const w = resetWarning();
+    return ctx.reply(w.text, w.extra);
+}
+bot.hears('♻️ Скинути продажі', askReset);
+
+bot.command('reset_tickets', (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+    if (ctx.message.text.split(' ')[1] === 'confirm') return ctx.reply(doReset());
+    return askReset(ctx);
+});
+
+bot.action('reset:yes', async (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.answerCbQuery('Тільки для оргів!');
+    await editView(ctx, { text: doReset(), extra: {} });
+    return ctx.answerCbQuery('Готово');
+});
+
+bot.action('reset:no', async (ctx) => {
+    await editView(ctx, { text: '↩️ Скасовано, нічого не змінено.', extra: {} });
+    return ctx.answerCbQuery();
 });
 
 // Останній обробник: усе, що не розпізнали вище. Якщо людина чекає на оплату,
