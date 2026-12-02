@@ -23,6 +23,7 @@ const SCANNER_URL = event.scannerUrl;
 // request_id для кнопок вибору контакту
 const SCANNER_REQUEST_ID = 1; // "Додати сканера"
 const ADMIN_REQUEST_ID = 2;   // "Додати адміна"
+const PERFORMER_REQUEST_ID = 3; // "Додати виступаючих"
 
 // На Railway це постійний диск /data. DATA_DIR можна перевизначити (наприклад, для тестів).
 const DATA_DIR = process.env.DATA_DIR || '/data';
@@ -80,6 +81,35 @@ function isScanner(idStr) {
     return loadScannersDB().includes(idStr);
 }
 
+// Виступаючі: лише вони можуть купити квиток «Для виступаючих»
+function loadPerformersDB() {
+    try {
+        const parsed = loadJson('performers.json', []);
+        if (Array.isArray(parsed)) return parsed;
+    } catch (e) { console.log('performers.json пошкоджено — використовую порожній список'); }
+    return [];
+}
+function savePerformersDB(ids) { saveJson('performers.json', ids); }
+function isPerformer(idStr) { return loadPerformersDB().includes(idStr); }
+
+// Імена людей, яких додали через вибір контакту (щоб у списках було видно не лише ID)
+function loadPeopleDB() {
+    try { return loadJson('people.json', {}); } catch (e) { return {}; }
+}
+function rememberPeople(users) {
+    const people = loadPeopleDB();
+    for (const u of users) {
+        const name = [u.first_name, u.last_name].filter(Boolean).join(' ');
+        const label = [u.username ? `@${u.username}` : '', name].filter(Boolean).join(' ');
+        if (label) people[String(u.user_id)] = label;
+    }
+    saveJson('people.json', people);
+}
+function personLabel(id) {
+    const label = loadPeopleDB()[id];
+    return label ? `${label} (${id})` : id;
+}
+
 function loadConfigDB() { return loadJson('config.json', { performerTicketsOpen: true }); }
 function saveConfigDB(config) { saveJson('config.json', config); }
 
@@ -100,6 +130,10 @@ bot.start(async (ctx) => {
         buttons.push(['📊 Статистика', Markup.button.webApp('🧪 Тест', TEST_APP_URL)]);
         buttons.push([Markup.button.userRequest('➕ Додати адміна', ADMIN_REQUEST_ID), '➖ Видалити адміна']);
         buttons.push([Markup.button.userRequest('➕ Додати сканера', SCANNER_REQUEST_ID)]);
+        buttons.push([
+            Markup.button.userRequest('➕ Додати виступаючих', PERFORMER_REQUEST_ID, { max_quantity: 10, request_name: true, request_username: true }),
+            '📋 Виступаючі'
+        ]);
         buttons.push(['🟢 Увімкнути виступаючих', '🔴 Вимкнути виступаючих']);
     }
     ctx.reply(`Вітаємо на ${event.name}! 🎫`, Markup.keyboard(buttons).resize());
@@ -118,7 +152,7 @@ bot.on('message', async (ctx, next) => {
 
             db[ticketId].used = true;
             saveDB(db);
-            return ctx.reply(`✅ Прохід дозволено! Квиток погашено.${db[ticketId].test ? ' (тест)' : ''}`);
+            return ctx.reply(`✅ Прохід дозволено! Квиток погашено.${db[ticketId].test ? ' (тест)' : ''}\n🎫 ${db[ticketId].type || 'тип невідомий'}`);
         }
 
         try {
@@ -136,6 +170,9 @@ bot.on('message', async (ctx, next) => {
                 const config = loadConfigDB();
                 if (config.performerTicketsOpen === false) {
                     return ctx.reply('Продаж квитків для виступаючих ще не відкрито.');
+                }
+                if (!isPerformer(userId.toString())) {
+                    return ctx.reply('🎤 Квиток «Для виступаючих» — лише для тих, хто пройшов відбір.\n\nЯкщо ти пройшов — напиши оргам, щоб тебе додали до списку виступаючих, і спробуй ще раз. Або обери «Класичний».');
                 }
             }
 
@@ -590,10 +627,14 @@ bot.hears('➖ Видалити адміна', (ctx) => {
 // Telegram повертає вибраних користувачів з request_id тієї кнопки, яку натиснули.
 const CONTACT_PICKERS = {
     [ADMIN_REQUEST_ID]: { load: loadAdminsDB, save: saveAdminsDB, addedLabel: 'адміна', countLabel: 'адмінів', alreadyLabel: 'Вже адмін' },
-    [SCANNER_REQUEST_ID]: { load: loadScannersDB, save: saveScannersDB, addedLabel: 'сканера', countLabel: 'сканерів', alreadyLabel: 'Вже сканер' }
+    [SCANNER_REQUEST_ID]: { load: loadScannersDB, save: saveScannersDB, addedLabel: 'сканера', countLabel: 'сканерів', alreadyLabel: 'Вже сканер' },
+    [PERFORMER_REQUEST_ID]: {
+        load: loadPerformersDB, save: savePerformersDB, addedLabel: 'виступаючих', countLabel: 'виступаючих', alreadyLabel: 'Вже у списку',
+        notify: `🎤 Тебе додано до списку виступаючих ${event.name}! Тепер можеш купити квиток «Для виступаючих» через кнопку «Купити квиток 🎟».`
+    }
 };
 
-bot.on(message('users_shared'), (ctx, next) => {
+bot.on(message('users_shared'), async (ctx, next) => {
     const shared = ctx.message.users_shared;
     const picker = CONTACT_PICKERS[shared.request_id];
     if (!picker) return next();
@@ -614,11 +655,40 @@ bot.on(message('users_shared'), (ctx, next) => {
     }
 
     if (added.length) picker.save(ids);
+    rememberPeople(shared.users);
 
     const lines = [];
-    if (added.length) lines.push(`✅ Додано ${picker.addedLabel}: ${added.join(', ')}. Всього ${picker.countLabel}: ${ids.length}`);
-    if (already.length) lines.push(`${picker.alreadyLabel}: ${already.join(', ')}`);
-    ctx.reply(lines.join('\n'));
+    if (added.length) lines.push(`✅ Додано ${picker.addedLabel}: ${added.map(personLabel).join(', ')}. Всього ${picker.countLabel}: ${ids.length}`);
+    if (already.length) lines.push(`${picker.alreadyLabel}: ${already.map(personLabel).join(', ')}`);
+
+    // Повідомляємо доданих (вийде лише з тими, хто вже запускав бота)
+    if (picker.notify && added.length) {
+        const unreachable = [];
+        for (const id of added) {
+            try { await ctx.telegram.sendMessage(id, picker.notify); } catch (e) { unreachable.push(personLabel(id)); }
+        }
+        if (unreachable.length) lines.push(`ℹ️ Не вдалося написати: ${unreachable.join(', ')} — вони ще не запускали бота. У списку вони є, купити зможуть, щойно відкриють бота.`);
+    }
+    return ctx.reply(lines.join('\n'));
+});
+
+function listPerformers(ctx) {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+    const ids = loadPerformersDB();
+    if (!ids.length) return ctx.reply('Список виступаючих порожній. Додай їх кнопкою «➕ Додати виступаючих».');
+    return ctx.reply(`🎤 Виступаючі (${ids.length}):\n${ids.map((id, i) => `${i + 1}. ${personLabel(id)}`).join('\n')}\n\nВидалити: /removeperformer <telegram_id>`);
+}
+bot.hears('📋 Виступаючі', listPerformers);
+bot.command('performers', listPerformers);
+
+bot.command('removeperformer', (ctx) => {
+    if (!isAdmin(ctx.from.id.toString())) return ctx.reply('Тільки для оргів!');
+    const targetId = ctx.message.text.split(' ')[1];
+    if (!targetId || !isValidTelegramId(targetId)) return ctx.reply('Використання: /removeperformer <telegram_id>');
+    const result = removeScannerId(loadPerformersDB(), targetId);
+    if (!result.removed) return ctx.reply('Цього ID немає у списку виступаючих.');
+    savePerformersDB(result.scannerIds);
+    ctx.reply(`✅ Видалено з виступаючих: ${personLabel(targetId)}. Залишилось: ${result.scannerIds.length}`);
 });
 
 bot.command('addscanner', (ctx) => {

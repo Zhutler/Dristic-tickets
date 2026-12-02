@@ -51,7 +51,7 @@ function callback(from, data) {
 }
 
 async function send(update) { calls = []; await bot.handleUpdate(update); return calls; }
-function repliesTo(chatId, cs = calls) { return cs.filter(c => c.method === 'sendMessage' && c.payload.chat_id === chatId).map(c => c.payload.text); }
+function repliesTo(chatId, cs = calls) { return cs.filter(c => c.method === 'sendMessage' && String(c.payload.chat_id) === String(chatId)).map(c => c.payload.text); }
 function keyboardOf(cs) {
     return cs.find(c => c.method === 'sendMessage').payload.reply_markup.keyboard.flat()
         .map(b => (typeof b === 'string' ? { text: b } : b));
@@ -169,6 +169,43 @@ test('performer sales closed: real purchase blocked, admin test purchase allowed
     assert.match(repliesTo(BUYER)[0], /ще не відкрито/);
     await send(webApp(ADMIN, { ticket: 'Для виступаючих', count: 1, test: true }));
     assert.match(repliesTo(ADMIN)[0], /^🧪 ТЕСТ/);
+});
+
+test('performer ticket: only people on the performers list can buy it', async () => {
+    resetData();
+    await send(webApp(BUYER, { ticket: 'Для виступаючих', count: 1 }));
+    assert.match(repliesTo(BUYER)[0], /лише для тих, хто пройшов відбір/);
+    assert.ok(!fs.existsSync(path.join(DATA_DIR, 'requests.json')) || !readData('requests.json')[`draft_${BUYER}`], 'no purchase started');
+
+    // Адмін додає виступаючого через вибір контакту — йому приходить повідомлення
+    await send(msg(ADMIN, { users_shared: { request_id: 3, users: [{ user_id: BUYER, username: 'star', first_name: 'Зірка' }] } }));
+    assert.match(repliesTo(ADMIN)[0], /✅ Додано виступаючих: @star Зірка/);
+    assert.match(repliesTo(BUYER)[0], /Тебе додано до списку виступаючих/);
+    assert.deepEqual(readData('performers.json'), [String(BUYER)]);
+
+    await send(webApp(BUYER, { ticket: 'Для виступаючих', count: 1 }));
+    assert.match(repliesTo(BUYER)[0], new RegExp(`${PERFORMER} ₴`));
+
+    await send(text(ADMIN, '📋 Виступаючі'));
+    assert.match(repliesTo(ADMIN)[0], /1\. @star Зірка/);
+
+    await send(text(ADMIN, `/removeperformer ${BUYER}`));
+    assert.deepEqual(readData('performers.json'), []);
+    await send(webApp(BUYER, { ticket: 'Для виступаючих', count: 1 }));
+    assert.match(repliesTo(BUYER)[0], /лише для тих, хто пройшов відбір/);
+});
+
+test('non-admin cannot add performers', async () => {
+    resetData();
+    await send(usersShared(BUYER, 3, [BUYER]));
+    assert.deepEqual(repliesTo(BUYER), ['Тільки для оргів!']);
+});
+
+test('scanner shows the ticket type', async () => {
+    resetData();
+    fs.writeFileSync(path.join(DATA_DIR, 'tickets.json'), JSON.stringify({ T1: { used: false, type: 'Для виступаючих' } }));
+    await send(scan(ADMIN, 'T1'));
+    assert.match(repliesTo(ADMIN)[0], /Прохід дозволено[\s\S]*Для виступаючих/);
 });
 
 test('waiting for receipt + sends a link/text → bot asks for an image', async () => {
